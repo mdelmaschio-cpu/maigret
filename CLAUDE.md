@@ -8,6 +8,8 @@ Maigret is an OSINT tool that collects information about a person by username, s
 
 ## Commands
 
+**Python version:** 3.10 or higher required (`python ^3.10` in `pyproject.toml`).
+
 **Install dependencies:**
 ```sh
 poetry install          # production deps only
@@ -18,6 +20,32 @@ poetry install --with dev  # include dev/test deps
 ```sh
 poetry run maigret <username>
 python3 -m maigret <username>
+```
+
+**Key CLI flags** (beyond basic username search):
+```sh
+# Output control
+--print-not-found         # also print sites where username was not found
+--print-errors            # print HTTP/connection error messages
+--reports-sorting top     # sort by Alexa rank (default: default)
+
+# Search modifiers
+--permute                 # generate username permutations with separators
+--with-domains            # also check domain-style sites
+--parse <URL>             # parse a page URL and extract profile IDs
+--submit <profile_url>    # interactively submit a new site to the database
+
+# AI analysis
+--ai                      # run AI-powered analysis on found profiles
+--ai-model gpt-4o         # OpenAI model to use (default from settings)
+
+# Database
+--force-update            # force a database update check on startup
+--no-autoupdate           # skip auto-update entirely
+--use-disabled-sites      # include sites marked disabled in data.json
+--self-check              # validate test accounts in the database
+--auto-disable            # disable sites that fail self-check
+--diagnose                # print detailed error info during self-check
 ```
 
 **Run tests:**
@@ -66,7 +94,21 @@ poetry run maigret --self-check --auto-disable --diagnose
 
 4. **`maigret/sites.py`** — Data model. `MaigretSite` represents one site entry with all its check configuration. `MaigretDatabase` loads/saves `data.json` and provides filtering methods like `ranked_sites_dict()` (filter by top N Alexa rank, tags, ID type, disabled status).
 
-5. **`maigret/result.py`** — `MaigretCheckResult` and `MaigretCheckStatus` enum (CLAIMED/AVAILABLE/UNKNOWN/ILLEGAL).
+5. **`maigret/result.py`** — `MaigretCheckResult` and `MaigretCheckStatus` enum (CLAIMED/AVAILABLE/UNKNOWN/ILLEGAL). The `query_time` field is populated with elapsed seconds via `time.monotonic()` after each check.
+
+6. **`maigret/ai.py`** — AI-powered post-search analysis. Sends a structured prompt to an OpenAI-compatible endpoint (streaming) and renders the markdown response. Model and API base URL come from `Settings`. Enabled with `--ai`.
+
+7. **`maigret/activation.py`** — Site-specific session setup for platforms that need it (Twitter/X, Vimeo, OnlyFans, etc.). Contains cookie handling and a `CloudflareSession` helper for Cloudflare-protected sites. Called before checking when a site's config requires it.
+
+8. **`maigret/submit.py`** — Interactive site submission. `Submitter` class fetches a profile URL, detects the site's check type, extracts presence/absence strings, and guides the user through completing the entry. Also used by `maigret --submit <url>`.
+
+9. **`maigret/permutator.py`** — Generates username variants by inserting common separators (`.`, `-`, `_`, etc.). Used when `--permute` is passed; the resulting list feeds back into the search queue alongside the original username.
+
+10. **`maigret/errors.py`** — Error detection and classification. Defines `COMMON_ERRORS` (Cloudflare, captcha, bot-protection patterns), `TEMPORARY_ERRORS_TYPES`, and helpers `detect()`, `is_important()`, `is_permanent()`, and `notify_about_errors()`. Used by `checking.py` to classify and surface HTTP failures.
+
+11. **`maigret/types.py`** — Thin type-alias module: `QueryDraft`, `QueryOptions`, `QueryResultWrapper`.
+
+12. **`wizard.py`** (top-level, not inside the package) — Interactive CLI wizard; wraps the search flow with guided prompts for casual users.
 
 ### Checker abstraction
 
@@ -94,6 +136,11 @@ The database auto-updates on startup (unless `--no-autoupdate`). The cached copy
 
 `Settings` loads from three paths in order (later paths override earlier): bundled `maigret/resources/settings.json` → `~/.maigret/settings.json` → `./settings.json`. All settings can be overridden from CLI args.
 
+AI-related settings (set in any settings.json or via CLI):
+- `openai_api_key` — API key for OpenAI (or compatible provider)
+- `openai_model` — model name, default `"gpt-4o"`
+- `openai_api_base_url` — custom endpoint, useful for local models or Azure OpenAI
+
 ### Public API (`maigret/__init__.py`)
 
 For library use, the package exports:
@@ -104,7 +151,7 @@ For library use, the package exports:
 
 ### Web interface (`maigret/web/`)
 
-Flask app (`app.py`) with Jinja2 templates. Search runs in a background thread via `threading.Thread`. Results stored in an in-memory dict keyed by timestamp. Reports written to `/tmp/maigret_reports/`. Host defaults to `127.0.0.1`; override with `FLASK_HOST` env var.
+Flask app (`app.py`) with Jinja2 templates. Search runs in a background thread via `threading.Thread`. Two in-memory dicts track state: `background_jobs` (running threads keyed by timestamp) and `job_results` (completed results). Reports written to `/tmp/maigret_reports/` in a per-session subfolder; all formats (CSV, JSON, PDF, HTML, Graph) are generated together. Host defaults to `127.0.0.1`; override with `FLASK_HOST` env var.
 
 ### Report generation (`maigret/report.py`)
 
@@ -114,6 +161,26 @@ All report formats (HTML, PDF, CSV, JSON/NDJSON, XMind, Markdown, graph) are gen
 
 Defined in `checking.py::SUPPORTED_IDS`: `username`, `yandex_public_id`, `gaia_id`, `vk_id`, `ok_id`, `wikimapia_uid`, `steam_id`, `uidme_uguid`, `yelp_userid`.
 
+### Resources (`maigret/resources/`)
+
+Key files beyond `data.json` and `settings.json`:
+- `ai_prompt.txt` — system prompt sent to the AI model when `--ai` is used
+- `simple_report_pdf.tpl` / `simple_report_pdf.css` — Jinja2 template + CSS for PDF reports
+- `db_meta.json` — auto-generated metadata summary of the database (regenerated by the pre-commit hook via `utils/generate_db_meta.py`; do not hand-edit)
+
+### Utility scripts (`utils/`)
+
+Developer and maintenance scripts, not part of the installed package:
+- `generate_db_meta.py` — generates `maigret/resources/db_meta.json` (also called by pre-commit hook)
+- `site_check.py` — detailed per-site validation and debugging (~33 KB)
+- `check_engines.py` — validates engine configurations
+- `check_top_n.py` — runs checks against the top-N ranked sites
+- `import_sites.py` — bulk-imports site entries into the database
+- `add_tags.py` — batch-assigns tags to sites
+- `update_site_data.py` — CLI entry point `update_sitesmd`; syncs `sites.md` from the database
+- `sites_diff.py` — diffs two database snapshots
+- `fp_probe_top_sites.py` — probes sites for TLS fingerprint detection
+
 ## Testing conventions
 
 - `pytest.ini` sets `asyncio_mode=auto` — all async tests run without explicit `@pytest.mark.asyncio`.
@@ -121,6 +188,13 @@ Defined in `checking.py::SUPPORTED_IDS`: `username`, `yandex_public_id`, `gaia_i
 - Test fixtures are in `tests/conftest.py`. Key fixtures: `default_db` (loads the real `data.json`), `test_db` (loads `tests/db.json`), `local_test_db` (loads `tests/local.json` — for local HTTP server tests using `pytest-httpserver`).
 - `tests/local.json` defines fake sites pointing to `localhost:8989` for deterministic checker tests.
 - Reports created during tests are auto-cleaned by the `reports_autoclean` autouse fixture.
+
+Test files beyond `test_checking.py`:
+- `test_cli.py` — CLI argument parsing
+- `test_data.py` — database integrity and field validation
+- `test_activation.py` — site activation mechanisms
+- `test_twitter.py` — Twitter/X-specific checks
+- `test_submit.py` — site submission flow
 
 ## Adding a new site
 
